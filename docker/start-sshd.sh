@@ -34,7 +34,18 @@ SSH_AUTH_KEYS="/config/.ssh/authorized_keys"
 # "first boot on this volume", including across container restarts.
 SSHD_MARKER="${SSH_HOST_KEY_DIR}/sshd-provisioned"
 SSHD_LOG="/config/.ssh-host/sshd.log"
+# Bounded logging cap for the -e log: at each startup only the last N lines are
+# kept (rotate-or-truncate in place), so the log cannot grow unbounded across
+# restarts on the persistent volume. sshd keeps writing to the same path.
+SSHD_LOG_MAX_LINES=200
 SSHD_PORT=22
+# How to tell the listening MASTER daemon from its session children. OpenSSH
+# rewrites the master's process title to `sshd: /usr/sbin/sshd -D ...` (its full
+# command path + arguments), while session forks are `sshd-session: user@host`
+# / `sshd-session: user [priv]` (no path). So the substring below matches the
+# master but never a session child - matching the bare name `sshd` (as pidof
+# does) would let a session child mask a dead master.
+SSHD_MASTER_RE='sshd: /usr/sbin/sshd'
 
 # --- 1. Install openssh-server (idempotent) --------------------------------
 if [ -x /usr/sbin/sshd ]; then
@@ -58,40 +69,42 @@ mkdir -p /run/sshd
 chmod 0755 /run/sshd
 
 # --- 2. Host keys on the persistent volume ---------------------------------
-# First boot generates them; every later boot reuses them. A rebuild of the image
-# - or any other container from the same volume - keeps the SAME keys, so clients
-# never see "REMOTE HOST IDENTIFICATION HAS CHANGED".
+# Generate ONLY the missing key types; existing pairs are never touched. A
+# rebuild of the image - or any other container from the same volume - keeps
+# the SAME keys, so clients never see "REMOTE HOST IDENTIFICATION HAS
+# CHANGED". (Regenerating all three when any one was missing would hand back
+# the untouched types to clients as changed.)
 mkdir -p "$SSH_HOST_KEY_DIR"
 chmod 0755 "$SSH_HOST_KEY_DIR"
 chown "$SSHD_USER:$SSHD_GROUP" "$SSH_HOST_KEY_DIR" 2>/dev/null || true
 
 # `ssh-keygen -A -f <dir>` writes to <dir>/etc/ssh/ssh_host_* (wrong paths), so
 # generate each type explicitly at the paths the rest of this script expects.
-NEEDS_KEYGEN=0
 for KEY_TYPE in rsa ecdsa ed25519; do
-    [ -f "${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key" ] || NEEDS_KEYGEN=1
+    KEY_FILE="${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key"
+    PUB_FILE="${KEY_FILE}.pub"
+    if [ ! -f "$KEY_FILE" ]; then
+        echo "[start-sshd] generating missing ${KEY_TYPE} host key in $SSH_HOST_KEY_DIR."
+        ssh-keygen -q -t "$KEY_TYPE" -N '' -C "hermes-webtop-host" \
+            -f "$KEY_FILE" </dev/null
+    elif [ ! -f "$PUB_FILE" ]; then
+        # Only the public half is missing (a half-finished write); derive it
+        # from the private key instead of generating a new pair.
+        echo "[start-sshd] regenerating missing ${KEY_TYPE} public host key from the private key."
+        ssh-keygen -y -f "$KEY_FILE" > "$PUB_FILE"
+    fi
 done
 
-if [ "$NEEDS_KEYGEN" -eq 1 ]; then
-    echo "[start-sshd] first boot: generating host keys in $SSH_HOST_KEY_DIR."
-    rm -f "$SSH_HOST_KEY_DIR"/ssh_host_rsa_key* \
-          "$SSH_HOST_KEY_DIR"/ssh_host_ecdsa_key* \
-          "$SSH_HOST_KEY_DIR"/ssh_host_ed25519_key*
-    for KEY_TYPE in rsa ecdsa ed25519; do
-        ssh-keygen -q -t "$KEY_TYPE" -N '' -C "hermes-webtop-host" \
-            -f "${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key" </dev/null
-    done
-else
-    echo "[start-sshd] reusing existing host keys from $SSH_HOST_KEY_DIR."
-fi
-
 # Permissions every boot - the volume may have been written by another uid, and
-# sshd rejects a group/world-readable private key.
-chmod 600 "$SSH_HOST_KEY_DIR"/ssh_host_rsa_key \
-          "$SSH_HOST_KEY_DIR"/ssh_host_ecdsa_key \
-          "$SSH_HOST_KEY_DIR"/ssh_host_ed25519_key
-chmod 644 "$SSH_HOST_KEY_DIR"/ssh_host_*_key.pub 2>/dev/null || true
-chown "$SSHD_USER:$SSHD_GROUP" "$SSH_HOST_KEY_DIR"/ssh_host_* 2>/dev/null || true
+# sshd rejects a group/world-readable private key. Per-file so one missing
+# type never skips the others.
+for KEY_TYPE in rsa ecdsa ed25519; do
+    KEY_FILE="${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key"
+    [ -f "$KEY_FILE" ] || continue
+    chmod 600 "$KEY_FILE"
+    [ -f "${KEY_FILE}.pub" ] && chmod 644 "${KEY_FILE}.pub"
+    chown "$SSHD_USER:$SSHD_GROUP" "$KEY_FILE" 2>/dev/null || true
+done
 
 # sshd reads its host keys from /etc/ssh, which apt owns. Copy (not symlink) so
 # /etc/ssh keeps a normal apt-managed layout while the authoritative keys stay
@@ -168,16 +181,38 @@ if ! /usr/sbin/sshd -t -f "$SSHD_CONFIG"; then
 fi
 
 # --- 5. Start sshd detached (nohup) ----------------------------------------
-# Idempotent: if a healthy sshd is already listening, leave it alone. That makes
-# this script safe to re-run by hand and across container restarts.
-if pidof sshd >/dev/null 2>&1 || pgrep -f "sshd: /usr/sbin/sshd" >/dev/null 2>&1; then
-    echo "[start-sshd] sshd already running (pid $(pgrep -f 'sshd: /usr/sbin/sshd' | head -1)), leaving it alone."
+# Bounded logging: the -e log below appends to a file on the persistent
+# volume, which would grow without limit across restarts. At startup, keep
+# only the last $SSHD_LOG_MAX_LINES lines, rewritten in place - sshd's
+# O_APPEND descriptor keeps writing to the same path.
+if [ -f "$SSHD_LOG" ] && [ "$(wc -l < "$SSHD_LOG" 2>/dev/null || echo 0)" -gt "$SSHD_LOG_MAX_LINES" ]; then
+    tail -n "$SSHD_LOG_MAX_LINES" "$SSHD_LOG" > "${SSHD_LOG}.keep" 2>/dev/null
+    cat "${SSHD_LOG}.keep" > "$SSHD_LOG"
+    rm -f "${SSHD_LOG}.keep"
+    echo "[start-sshd] rotated sshd log down to its last $SSHD_LOG_MAX_LINES lines."
+fi
+
+# Idempotent: skip startup ONLY when the master daemon is alive AND actually
+# listening on the port. Matching the bare name `sshd` is wrong: OpenSSH
+# session children (`sshd-session: ...`) keep running after the master dies,
+# so a re-run with open sessions could mask a dead listener and leave SSH
+# unreachable for new connections. OpenSSH rewrites the master's process title
+# to `sshd: /usr/sbin/sshd -D ...` (see $SSHD_MASTER_RE); session children are
+# `sshd-session: ...`, so that pattern matches the master and its full command
+# path + arguments but never a session child. We additionally require the port
+# to be listening, so re-running after the master died (crash or kill, sessions
+# still open) launches a fresh master and restores access for new connections.
+if pgrep -f "$SSHD_MASTER_RE" >/dev/null 2>&1 \
+   && { ss -ltn 2>/dev/null | grep -q ":${SSHD_PORT} " \
+        || (echo > "/dev/tcp/127.0.0.1/${SSHD_PORT}") >/dev/null 2>&1; }; then
+    echo "[start-sshd] sshd master already running and listening on port ${SSHD_PORT} (pid $(pgrep -f "$SSHD_MASTER_RE" | head -1)), leaving it alone."
 else
     echo "[start-sshd] starting sshd on port $SSHD_PORT..."
     mkdir -p "$(dirname "$SSHD_LOG")"
     # -D keeps it in the foreground (nohup provides the detachment), -e sends the
-    # log to stderr, which this redirect captures. The log lives on /config so it
-    # survives a container restart.
+    # log to stderr, which this redirect captures. The log lives on /config so
+    # it survives a container restart (capped at $SSHD_LOG_MAX_LINES per
+    # startup, see above).
     nohup /usr/sbin/sshd -D -e -f "$SSHD_CONFIG" >> "$SSHD_LOG" 2>&1 &
     disown
     echo "[start-sshd] sshd launched (pid $!); logging to $SSHD_LOG."
@@ -204,7 +239,8 @@ fi
 
 # crash-safety note: sshd is started detached here, not supervised by s6, so it
 # does not restart itself if it dies. Restart paths: `docker restart` (this
-# script runs again and adopts the running pid), or /custom-cont-init.d/start-sshd.sh.
+# script runs again), or re-running /custom-cont-init.d/start-sshd.sh by hand
+# - the master check above relaunches it even with session children still open.
 touch "$SSHD_MARKER"
 chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_MARKER" 2>/dev/null || true
 echo "[start-sshd] done. user '$SSHD_USER', key auth only, keys at $SSH_AUTH_KEYS."
