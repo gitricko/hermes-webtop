@@ -1,0 +1,210 @@
+#!/bin/bash
+# start-sshd.sh - run at container boot by the s6 `init-custom-files` service
+# (COPY *.sh /custom-cont-init.d/ runs every *.sh in filename-alphabetical order).
+#
+# Goal: make this container reachable over SSH (tailnet or LAN) instead of only
+# through `docker exec`. Key-only auth; password login stays off.
+#
+# Everything host-specific is derived at RUNTIME, not baked into the image: the
+# uid/gid of `abc` is mapped from the host's PUID/PGID (501/20 on the dev host,
+# 911/911 in a fresh base container), and host keys live on the persistent
+# /config volume so a rebuild never rewrites them and clients never see a
+# host-key-changed warning.
+#
+# Deliberately NOT an s6-rc service. s6-rc-compile runs in stage2 before any
+# init-* oneshot, so a service dir created by this script is not in the live db,
+# and the `s6-rc -u change` of the boot sequence holds the live lock for the whole
+# boot - registering from here races it ("unable to take lock: Resource busy")
+# and never settles. The house pattern for daemons started from these boot
+# scripts is nohup + a wait loop (see start-tailscale.sh, start-hermes.sh), so
+# sshd is started that way instead, idempotently, across restarts.
+set -uo pipefail
+
+echo "[start-sshd] provisioning sshd..."
+
+# --- Config ---------------------------------------------------------------
+# The sshd user. `abc` is the runtime user in this image; the NAME is stable even
+# though the numeric uid/gid are host-mapped, so hardcode the name, never an id.
+SSHD_USER="abc"
+SSHD_GROUP="$(id -gn "$SSHD_USER" 2>/dev/null || echo users)"
+SSH_HOST_KEY_DIR="/config/.ssh-host"
+SSHD_CONFIG="/etc/ssh/sshd_config"
+SSH_AUTH_KEYS="/config/.ssh/authorized_keys"
+# Runtime marker on persistent /config: distinguishes "already provisioned" from
+# "first boot on this volume", including across container restarts.
+SSHD_MARKER="${SSH_HOST_KEY_DIR}/sshd-provisioned"
+SSHD_LOG="/config/.ssh-host/sshd.log"
+SSHD_PORT=22
+
+# --- 1. Install openssh-server (idempotent) --------------------------------
+if [ -x /usr/sbin/sshd ]; then
+    echo "[start-sshd] openssh-server already installed, skipping apt."
+else
+    echo "[start-sshd] installing openssh-server..."
+    export DEBIAN_FRONTEND=noninteractive
+    if ! apt-get update -qq; then
+        echo "[start-sshd] FATAL: apt-get update failed" >&2
+        exit 1
+    fi
+    if ! apt-get install -y -qq openssh-server; then
+        echo "[start-sshd] FATAL: openssh-server install failed" >&2
+        exit 1
+    fi
+fi
+
+# sshd refuses to start without its privilege-separation directory. /run is a
+# fresh tmpfs on every s6 boot, so recreate it each time.
+mkdir -p /run/sshd
+chmod 0755 /run/sshd
+
+# --- 2. Host keys on the persistent volume ---------------------------------
+# First boot generates them; every later boot reuses them. A rebuild of the image
+# - or any other container from the same volume - keeps the SAME keys, so clients
+# never see "REMOTE HOST IDENTIFICATION HAS CHANGED".
+mkdir -p "$SSH_HOST_KEY_DIR"
+chmod 0755 "$SSH_HOST_KEY_DIR"
+chown "$SSHD_USER:$SSHD_GROUP" "$SSH_HOST_KEY_DIR" 2>/dev/null || true
+
+# `ssh-keygen -A -f <dir>` writes to <dir>/etc/ssh/ssh_host_* (wrong paths), so
+# generate each type explicitly at the paths the rest of this script expects.
+NEEDS_KEYGEN=0
+for KEY_TYPE in rsa ecdsa ed25519; do
+    [ -f "${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key" ] || NEEDS_KEYGEN=1
+done
+
+if [ "$NEEDS_KEYGEN" -eq 1 ]; then
+    echo "[start-sshd] first boot: generating host keys in $SSH_HOST_KEY_DIR."
+    rm -f "$SSH_HOST_KEY_DIR"/ssh_host_rsa_key* \
+          "$SSH_HOST_KEY_DIR"/ssh_host_ecdsa_key* \
+          "$SSH_HOST_KEY_DIR"/ssh_host_ed25519_key*
+    for KEY_TYPE in rsa ecdsa ed25519; do
+        ssh-keygen -q -t "$KEY_TYPE" -N '' -C "hermes-webtop-host" \
+            -f "${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key" </dev/null
+    done
+else
+    echo "[start-sshd] reusing existing host keys from $SSH_HOST_KEY_DIR."
+fi
+
+# Permissions every boot - the volume may have been written by another uid, and
+# sshd rejects a group/world-readable private key.
+chmod 600 "$SSH_HOST_KEY_DIR"/ssh_host_rsa_key \
+          "$SSH_HOST_KEY_DIR"/ssh_host_ecdsa_key \
+          "$SSH_HOST_KEY_DIR"/ssh_host_ed25519_key
+chmod 644 "$SSH_HOST_KEY_DIR"/ssh_host_*_key.pub 2>/dev/null || true
+chown "$SSHD_USER:$SSHD_GROUP" "$SSH_HOST_KEY_DIR"/ssh_host_* 2>/dev/null || true
+
+# sshd reads its host keys from /etc/ssh, which apt owns. Copy (not symlink) so
+# /etc/ssh keeps a normal apt-managed layout while the authoritative keys stay
+# on the persistent volume.
+for KEY_TYPE in rsa ecdsa ed25519; do
+    SRC="${SSH_HOST_KEY_DIR}/ssh_host_${KEY_TYPE}_key"
+    DST="/etc/ssh/ssh_host_${KEY_TYPE}_key"
+    [ -f "$SRC" ] || continue
+    install -m 600 -o root -g root "$SRC" "$DST"
+    [ -f "${SRC}.pub" ] && install -m 644 -o root -g root "${SRC}.pub" "${DST}.pub"
+done
+
+# --- 3. Authorized keys (never clobber) ------------------------------------
+# Where the captain pastes their public key. Created empty when absent; an
+# existing file is left exactly as it is.
+mkdir -p /config/.ssh
+if [ ! -f "$SSH_AUTH_KEYS" ]; then
+    echo "[start-sshd] creating empty $SSH_AUTH_KEYS (paste your public key here)."
+    : > "$SSH_AUTH_KEYS"
+fi
+chmod 700 /config/.ssh
+chmod 600 "$SSH_AUTH_KEYS"
+chown "$SSHD_USER:$SSHD_GROUP" /config/.ssh "$SSH_AUTH_KEYS"
+
+# --- 4. sshd_config written at boot ----------------------------------------
+# Written at boot, not baked in, because the runtime user's uid/gid are
+# host-mapped (so is the group name in AuthorizedKeysFile ownership checks).
+cat > "$SSHD_CONFIG" <<EOF
+# Written at boot by /custom-cont-init.d/start-sshd.sh - do not edit by hand,
+# it is regenerated on every container start.
+Port $SSHD_PORT
+AddressFamily any
+
+# Key-only. PermitEmptyPasswords no closes the empty-password path explicitly,
+# and AuthenticationMethods publickey stops any fallback to a weaker method.
+PermitRootLogin no
+PasswordAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AllowUsers $SSHD_USER
+AuthorizedKeysFile $SSH_AUTH_KEYS
+UseDNS no
+
+# Authoritative host keys live on the persistent volume; the copies under
+# /etc/ssh (step 2 above) are what the daemon reads.
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+
+# Modern sshd (>=7.5) has no UsePrivilegeSeparation option - privsep is
+# mandatory and its unprivileged user ships with the package. StrictModes yes
+# makes sshd refuse a wrongly-permissioned authorized_keys.
+StrictModes yes
+MaxAuthTries 6
+
+LogLevel VERBOSE
+PidFile /run/sshd.pid
+PrintMotd no
+AcceptEnv LANG LC_*
+Subsystem sftp /usr/lib/openssh/sftp-server
+X11Forwarding no
+# The desktop is already exposed over the web stack; no need to tunnel it here.
+AllowTcpForwarding no
+AllowAgentForwarding no
+EOF
+chmod 600 "$SSHD_CONFIG"
+
+# Fail the boot loudly rather than rendering SSH unusable and moving on.
+if ! /usr/sbin/sshd -t -f "$SSHD_CONFIG"; then
+    echo "[start-sshd] FATAL: sshd config validation failed" >&2
+    exit 1
+fi
+
+# --- 5. Start sshd detached (nohup) ----------------------------------------
+# Idempotent: if a healthy sshd is already listening, leave it alone. That makes
+# this script safe to re-run by hand and across container restarts.
+if pidof sshd >/dev/null 2>&1 || pgrep -f "sshd: /usr/sbin/sshd" >/dev/null 2>&1; then
+    echo "[start-sshd] sshd already running (pid $(pgrep -f 'sshd: /usr/sbin/sshd' | head -1)), leaving it alone."
+else
+    echo "[start-sshd] starting sshd on port $SSHD_PORT..."
+    mkdir -p "$(dirname "$SSHD_LOG")"
+    # -D keeps it in the foreground (nohup provides the detachment), -e sends the
+    # log to stderr, which this redirect captures. The log lives on /config so it
+    # survives a container restart.
+    nohup /usr/sbin/sshd -D -e -f "$SSHD_CONFIG" >> "$SSHD_LOG" 2>&1 &
+    disown
+    echo "[start-sshd] sshd launched (pid $!); logging to $SSHD_LOG."
+fi
+
+# --- 6. Confirm it is actually listening -----------------------------------
+SSHD_UP=0
+for ATTEMPT in $(seq 1 15); do
+    if ss -ltn 2>/dev/null | grep -q ":${SSHD_PORT} " \
+       || (echo > "/dev/tcp/127.0.0.1/${SSHD_PORT}") >/dev/null 2>&1; then
+        echo "[start-sshd] sshd listening on port $SSHD_PORT (confirmed after ${ATTEMPT}s)."
+        SSHD_UP=1
+        break
+    fi
+    sleep 1
+done
+
+if [ "$SSHD_UP" -eq 0 ]; then
+    echo "[start-sshd] WARNING: sshd not confirmed on port $SSHD_PORT within 15s;" \
+         "check $SSHD_LOG." >&2
+    echo "[start-sshd] done."
+    exit 1
+fi
+
+# crash-safety note: sshd is started detached here, not supervised by s6, so it
+# does not restart itself if it dies. Restart paths: `docker restart` (this
+# script runs again and adopts the running pid), or /custom-cont-init.d/start-sshd.sh.
+touch "$SSHD_MARKER"
+chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_MARKER" 2>/dev/null || true
+echo "[start-sshd] done. user '$SSHD_USER', key auth only, keys at $SSH_AUTH_KEYS."
