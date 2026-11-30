@@ -11,7 +11,11 @@
 # Behavioural env vars (thresholds only):
 #   HERMES_WEBTOP_SKIP_CHECKS     — comma-separated check names to skip
 #   HERMES_WEBTOP_DISK_WARN_PCT   — disk % threshold for warning (default: 85)
-#   HERMES_WEBTOP_CRITICAL_SERVICES— ports whose failure → exit 2 (default: all 4)
+#   HERMES_WEBTOP_CRITICAL_SERVICES — space-separated ports whose failure →
+#     exit 2 (default: 3000 8888 7352 20128 22 — includes sshd on :22).
+#     The Hermes gateway (:9119) is always probed and always critical.
+#     Drop 22 from the list to opt out of the sshd check in environments where
+#     sshd provisioning was intentionally skipped.
 #
 # Exit codes:
 #   0  — all checks passed (or only warnings)
@@ -23,7 +27,12 @@ set -euo pipefail
 # ── Config ──────────────────────────────────────────────────────────────────
 SKIP_CHECKS="${HERMES_WEBTOP_SKIP_CHECKS:-}"
 DISK_WARN_PCT="${HERMES_WEBTOP_DISK_WARN_PCT:-85}"
-CRITICAL_SERVICES="${HERMES_WEBTOP_CRITICAL_SERVICES:-3000 8888 7352 20128}"
+CRITICAL_SERVICES="${HERMES_WEBTOP_CRITICAL_SERVICES:-3000 8888 7352 20128 22}"
+
+# Port → display-name table for the Services probe. Add a port here and to
+# CRITICAL_SERVICES above and it is probed on the shared budget automatically.
+SERVICE_NAMES=([3000]="WebTop" [8888]="CodeServer" [7352]="9Router"
+              [20128]="OmniRoute" [22]="SSH" [9119]="HermesGateway")
 
 HERMES_CONFIG="${HERMES_CONFIG:-$HOME/.hermes/config.yaml}"
 HERMES_GATEWAY_URL="${HERMES_GATEWAY_URL:-http://localhost:9119}"
@@ -120,7 +129,13 @@ if ! should_skip "services"; then
   # Poll all service ports until all respond or timeout
   PORT_POLL_TIMEOUT=600
   POLL_STARTED_AT=$(date +%s)
-  declare -A RESPONDED=([3000]="" [8888]="" [7352]="" [20128]="" [9119]="")
+
+  # Probe list = the critical list (overridable) + the always-on Hermes gateway.
+  PROBE_LIST="$CRITICAL_SERVICES 9119"; PROBE_LIST=$(echo "$PROBE_LIST" | tr -s ' ' ' ' | sed 's/^ //;s/ $//')
+  RESPONSE_PORTS=$(echo "$PROBE_LIST" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+
+  declare -A RESPONDED=()
+  for _p in $RESPONSE_PORTS; do RESPONDED["$_p"]=""; done
 
   while true; do
     NOW=$(date +%s)
@@ -128,9 +143,8 @@ if ! should_skip "services"; then
 
     # Collecting responses
     if [ "$ELAPSED" -gt "$PORT_POLL_TIMEOUT" ]; then
-      for pair in "3000:WebTop" "8888:CodeServer" "7352:9Router" "20128:OmniRoute" "9119:HermesGateway"; do
-        PORT="${pair%%:*}"
-        NAME="${pair##*:}"
+      for PORT in $RESPONSE_PORTS; do
+        NAME="${SERVICE_NAMES[$PORT]:-$PORT}"
         if [ "${RESPONDED[$PORT]}" != "true" ]; then
           echo "  $NAME (:$PORT) — ❌ never responded"
         fi
@@ -139,11 +153,27 @@ if ! should_skip "services"; then
     fi
 
     # Testing ports
-    for pair in "3000:WebTop" "8888:CodeServer" "7352:9Router" "20128:OmniRoute" "9119:HermesGateway"; do
-      PORT="${pair%%:*}"
-      NAME="${pair##*:}"
+    for PORT in $RESPONSE_PORTS; do
+      NAME="${SERVICE_NAMES[$PORT]:-$PORT}"
 
       if [ "${RESPONDED[$PORT]}" = "true" ]; then
+        continue
+      fi
+
+      # sshd (:22) is not HTTP — probe it with a TCP connect + banner read
+      # instead of an HTTP status code.
+      if [ "$PORT" = "22" ]; then
+        SSH_BANNER=$(timeout 5 bash -c "exec 3<>/dev/tcp/localhost/$PORT; IFS= read -r -t 3 line <&3; printf '%s' \"\$line\"" 2>/dev/null || true)
+        case "$SSH_BANNER" in
+          SSH-*)
+            echo "  $NAME (:$PORT) — ✅ accepting connections (${ELAPSED}s)"
+            RESPONDED[$PORT]="true"
+            ;;
+          *)
+            # no reply within the budget, or a non-SSH answer — keep polling
+            echo "  $NAME (:$PORT) — ⚠️ no SSH banner (${ELAPSED}s) — waiting..."
+            ;;
+        esac
         continue
       fi
 
@@ -166,7 +196,7 @@ if ! should_skip "services"; then
 
     # Check if all ports responded
     ALL_RESPONDED=true
-    for port in 3000 8888 7352 20128 9119; do
+    for port in $RESPONSE_PORTS; do
       if [ "${RESPONDED[$port]}" != "true" ]; then
         ALL_RESPONDED=false
         break
