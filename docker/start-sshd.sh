@@ -3,7 +3,22 @@
 # (COPY *.sh /custom-cont-init.d/ runs every *.sh in filename-alphabetical order).
 #
 # Goal: make this container reachable over SSH (tailnet or LAN) instead of only
-# through `docker exec`. Key-only auth; password login stays off.
+# through `docker exec`. Auth is key-based AND password-based: existing public
+# keys keep working alongside a password login for `abc`. One honest note on the
+# tradeoff: a password on a port reachable beyond the tailnet is brute-forceable
+# - the operator chose password auth; this script just delivers it cleanly.
+#
+# Where the password lives: NOT in the image and NOT in docker-compose - on the
+# persistent /config volume, at /config/.ssh-host/abc.passwd, a single
+# sha512-crypt hash line (the output of `openssl passwd -6`), never a plaintext
+# password. A rebuild keeps it; a fresh volume starts with no password, so `abc`
+# is key-only until one is supplied. Set/rotate it from the Docker host against
+# the mounted volume, e.g.:
+#
+#     openssl passwd -6 | sudo tee <vol>/.ssh-host/abc.passwd   # prompts for the password
+#
+# The script applies that hash to /etc/shadow on every boot (see section 4b);
+# it never invents a password and never logs the hash.
 #
 # Everything host-specific is derived at RUNTIME, not baked into the image: the
 # uid/gid of `abc` is mapped from the host's PUID/PGID (501/20 on the dev host,
@@ -46,6 +61,9 @@ SSHD_PORT=22
 # master but never a session child - matching the bare name `sshd` (as pidof
 # does) would let a session child mask a dead master.
 SSHD_MASTER_RE='sshd: /usr/sbin/sshd'
+# Where the abc password hash lives (on the persistent volume): a single line,
+# the output of `openssl passwd -6` - a sha512-crypt hash, never plaintext.
+SSHD_PWD_HASH_FILE="${SSH_HOST_KEY_DIR}/abc.passwd"
 
 # --- 1. Install openssh-server (idempotent) --------------------------------
 if [ -x /usr/sbin/sshd ]; then
@@ -138,14 +156,18 @@ cat > "$SSHD_CONFIG" <<EOF
 Port $SSHD_PORT
 AddressFamily any
 
-# Key-only. PermitEmptyPasswords no closes the empty-password path explicitly,
-# and AuthenticationMethods publickey stops any fallback to a weaker method.
+# Password + key. PasswordAuthentication yes so the abc password works; keep
+# PermitEmptyPasswords no and PermitRootLogin no so it is permissive, not
+# reckless. Omitting the AuthenticationMethods-publickey line means the
+# password path is not overridden by a key-only setting. PubkeyAuthentication yes means
+# existing keys keep working alongside passwords. UsePAM no (matches the live
+# container) so the shadow hash applied in 4b is consulted directly.
 PermitRootLogin no
-PasswordAuthentication no
+PasswordAuthentication yes
 PermitEmptyPasswords no
 PubkeyAuthentication yes
-KbdInteractiveAuthentication no
-AuthenticationMethods publickey
+KbdInteractiveAuthentication yes
+UsePAM no
 AllowUsers $SSHD_USER
 AuthorizedKeysFile $SSH_AUTH_KEYS
 UseDNS no
@@ -178,6 +200,27 @@ chmod 600 "$SSHD_CONFIG"
 if ! /usr/sbin/sshd -t -f "$SSHD_CONFIG"; then
     echo "[start-sshd] FATAL: sshd config validation failed" >&2
     exit 1
+fi
+
+# --- 4b. Password (sha512 hash on the persistent volume) -------------------
+# Apply the abc password to /etc/shadow at every boot, read from the volume.
+# This is what makes the password survive a rebuild: the secret lives on /config,
+# not in the image. chpasswd -e takes an ENCRYPTED hash (not cleartext), so the
+# file never contains the actual password. Idempotent and safe to re-run. The
+# hash is never echoed to the log. If absent/empty we do NOT invent a password
+# and do NOT fail the boot - we log that `abc` is key-only until one is supplied.
+if [ -s "$SSHD_PWD_HASH_FILE" ]; then
+    # Lock it down in case it was ever written loose: secret material, 600 abc.
+    chmod 600 "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
+    chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
+    # tr strips any stray whitespace/newline so chpasswd sees exactly the hash.
+    if printf '%s:%s\n' "$SSHD_USER" "$(tr -d '[:space:]' < "$SSHD_PWD_HASH_FILE")" | chpasswd -e; then
+        echo "[start-sshd] applied '$SSHD_USER' password hash from $SSHD_PWD_HASH_FILE to /etc/shadow."
+    else
+        echo "[start-sshd] WARNING: failed to apply password hash from $SSHD_PWD_HASH_FILE; password login for '$SSHD_USER' may not work." >&2
+    fi
+else
+    echo "[start-sshd] note: password auth is enabled but no password hash is configured at $SSHD_PWD_HASH_FILE; '$SSHD_USER' is key-only until one is supplied (see script header)."
 fi
 
 # --- 5. Start sshd detached (nohup) ----------------------------------------
@@ -243,4 +286,4 @@ fi
 # - the master check above relaunches it even with session children still open.
 touch "$SSHD_MARKER"
 chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_MARKER" 2>/dev/null || true
-echo "[start-sshd] done. user '$SSHD_USER', key auth only, keys at $SSH_AUTH_KEYS."
+echo "[start-sshd] done. user '$SSHD_USER', key + password auth; keys at $SSH_AUTH_KEYS, password hash at $SSHD_PWD_HASH_FILE."
