@@ -40,6 +40,20 @@
 # `usermod -p '*'`, and it is undone simply by applying a real hash (chpasswd
 # overwrites the whole field).
 #
+# Live reload: a mid-container hash ADD is not only a shadow change - it also
+# flips the generated sshd_config (PasswordAuthentication no -> yes). /etc/
+# shadow is read at auth time, but sshd's startup options only change on a
+# config reload, so a master that started key-only would keep refusing the new
+# password until restarted. The enforced state is therefore recorded as one
+# word in /config/.ssh-host/sshd-pwd-state ("password"/"keyonly"); a re-run that
+# finds a live master whose recorded state differs from this boot's computed
+# state - or whose record is missing/corrupt (treated as unknown) - SIGHUPs the
+# MASTER pid only. OpenSSH takes a soft restart on SIGHUP (verified on this
+# image: the master pid is unchanged and it logs "Received SIGHUP;" to the -e
+# log), re-reading its config and re-binding its listener WITHOUT touching open
+# sessions - so no restart, no disconnect, and no kill of session children.
+# Matching state: no signal, the running master is left exactly as it is.
+#
 # Watching sshd: the -e log lands on the persistent volume at
 # /config/.ssh-host/sshd.log (survives restarts), capped at
 # $SSHD_LOG_MAX_LINES lines, rewritten in place at every start. From the Docker
@@ -101,6 +115,12 @@ SSHD_MASTER_RE='sshd: /usr/sbin/sshd'
 # Where the abc password hash lives (on the persistent volume): a single line,
 # the output of `openssl passwd -6` - a sha512-crypt hash, never plaintext.
 SSHD_PWD_HASH_FILE="${SSH_HOST_KEY_DIR}/abc.passwd"
+# One-word record of the password state the RUNNING sshd master enforces
+# ("password" or "keyonly"): written whenever this script hands that state to a
+# live or fresh daemon (section 6). A later re-run inside the same container
+# life compares this boot's computed state against it to decide whether the
+# live master still holds a stale config and needs a SIGHUP reload.
+SSHD_STATE_FILE="${SSH_HOST_KEY_DIR}/sshd-pwd-state"
 
 # --- 1. Install openssh-server (idempotent) --------------------------------
 if [ -x /usr/sbin/sshd ]; then
@@ -351,6 +371,16 @@ if [ -f "$SSHD_LOG" ]; then
     echo "[start-sshd] trimmed sshd log to its last $SSHD_LOG_MAX_LINES lines."
 fi
 
+# Which state THIS run just wrote into $SSHD_CONFIG (section 5) and enforced on
+# /etc/shadow (section 5b): "password" or "keyonly". It is recorded next to the
+# host keys so the NEXT run can tell whether a live master still holds a stale
+# config.
+if [ "$SSHD_PASSWORD_AUTH" -eq 1 ]; then
+    SSHD_STATE_THIS_BOOT="password"
+else
+    SSHD_STATE_THIS_BOOT="keyonly"
+fi
+
 # Idempotent: skip startup ONLY when the master daemon is alive AND actually
 # listening on the port. Matching the bare name `sshd` is wrong: OpenSSH
 # session children (`sshd-session: ...`) keep running after the master dies,
@@ -361,10 +391,53 @@ fi
 # path + arguments but never a session child. We additionally require the port
 # to be listening, so re-running after the master died (crash or kill, sessions
 # still open) launches a fresh master and restores access for new connections.
-if pgrep -f "$SSHD_MASTER_RE" >/dev/null 2>&1 \
-   && { ss -ltn 2>/dev/null | grep -q ":${SSHD_PORT} " \
-        || (echo > "/dev/tcp/127.0.0.1/${SSHD_PORT}") >/dev/null 2>&1; }; then
-    echo "[start-sshd] sshd master already running and listening on port ${SSHD_PORT} (pid $(pgrep -f "$SSHD_MASTER_RE" | head -1)), leaving it alone."
+SSHD_MASTER_PID="$(pgrep -f "$SSHD_MASTER_RE" | head -1 || true)"
+SSHD_LISTENING=0
+if ss -ltn 2>/dev/null | grep -q ":${SSHD_PORT} " \
+   || (echo > "/dev/tcp/127.0.0.1/${SSHD_PORT}") >/dev/null 2>&1; then
+    SSHD_LISTENING=1
+fi
+if [ -n "$SSHD_MASTER_PID" ] && [ "$SSHD_LISTENING" -eq 1 ]; then
+    # A live master is holding the port. It started with whatever config the
+    # container had AT ITS START; /etc/shadow changes apply at auth time, but
+    # this run may have rewritten sshd_config with a different password state
+    # (a hash added since the master came up is the canonical case). Compare
+    # this run's state against the state recorded for the running master; a
+    # difference - or a missing/corrupt record (a master started before this
+    # feature existed) - means the master's options are stale, so reload it in
+    # place: SIGHUP makes OpenSSH take a soft restart (verified on this image:
+    # the master PID is unchanged and it logs "Received SIGHUP; restarting." to
+    # the -e log), re-reading its config and re-binding the listener WITHOUT
+    # killing open sessions - a kill/restart would not survive that promise.
+    SSHD_RECORD_STATE="$(tr -d '[:space:]' < "$SSHD_STATE_FILE" 2>/dev/null || true)"
+    case "$SSHD_RECORD_STATE" in
+        password|keyonly) ;;
+        *) SSHD_RECORD_STATE="unknown" ;;
+    esac
+    if [ "$SSHD_RECORD_STATE" = "$SSHD_STATE_THIS_BOOT" ]; then
+        echo "[start-sshd] sshd master already running and listening on port ${SSHD_PORT} (pid $SSHD_MASTER_PID, state '$SSHD_RECORD_STATE'), leaving it alone."
+    else
+        echo "[start-sshd] sshd master (pid $SSHD_MASTER_PID) still holds state '$SSHD_RECORD_STATE', this run enforces '$SSHD_STATE_THIS_BOOT'; SIGHUP to soft-restart it (open sessions survive)."
+        # Baseline the 'Received SIGHUP' line count so an old HUP from a
+        # previous run cannot confirm this one. (grep -c prints 0 and exits
+        # non-zero on no match, so normalize to a plain 0 instead of ||-ing a
+        # second 0 in.)
+        SSHD_HUP_MARKERS_BEFORE="$(grep -c 'Received SIGHUP' "$SSHD_LOG" 2>/dev/null)"
+        [ -n "$SSHD_HUP_MARKERS_BEFORE" ] || SSHD_HUP_MARKERS_BEFORE=0
+        kill -HUP "$SSHD_MASTER_PID" 2>/dev/null || true
+        SSHD_RELOADED=0
+        for _ in 1 2 3 4 5; do
+            sleep 1
+            SSHD_HUP_MARKERS_NOW="$(grep -c 'Received SIGHUP' "$SSHD_LOG" 2>/dev/null)"
+            [ -n "$SSHD_HUP_MARKERS_NOW" ] || SSHD_HUP_MARKERS_NOW=0
+            [ "$SSHD_HUP_MARKERS_NOW" -gt "$SSHD_HUP_MARKERS_BEFORE" ] && { SSHD_RELOADED=1; break; }
+        done
+        if [ "$SSHD_RELOADED" -eq 1 ] && kill -0 "$SSHD_MASTER_PID" 2>/dev/null; then
+            echo "[start-sshd] reload confirmed: sshd logged 'Received SIGHUP' in $SSHD_LOG and master pid $SSHD_MASTER_PID is still alive; live master now enforces '$SSHD_STATE_THIS_BOOT'."
+        else
+            echo "[start-sshd] WARNING: SIGHUP sent to pid $SSHD_MASTER_PID but no fresh 'Received SIGHUP' line (or a live master) appeared within 5s; the master may have died - a new one will start on the next run." >&2
+        fi
+    fi
 else
     echo "[start-sshd] starting sshd on port $SSHD_PORT..."
     mkdir -p "$(dirname "$SSHD_LOG")"
@@ -375,6 +448,14 @@ else
     nohup /usr/sbin/sshd -D -e -f "$SSHD_CONFIG" >> "$SSHD_LOG" 2>&1 &
     disown
     echo "[start-sshd] sshd launched (pid $!); logging to $SSHD_LOG."
+fi
+
+# First-ever boot has no state file: writing it now establishes the record the
+# reload check above relies on. A fresh master started in the else branch
+# enforces exactly this run's config, so the write is unconditionally safe.
+if [ -w "$(dirname "$SSHD_STATE_FILE")" ] 2>/dev/null; then
+    printf '%s\n' "$SSHD_STATE_THIS_BOOT" > "$SSHD_STATE_FILE"
+    chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_STATE_FILE" 2>/dev/null || true
 fi
 
 # --- 7. Confirm it is actually listening -----------------------------------
