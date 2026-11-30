@@ -17,8 +17,45 @@
 #
 #     openssl passwd -6 | sudo tee <vol>/.ssh-host/abc.passwd   # prompts for the password
 #
-# The script applies that hash to /etc/shadow on every boot (see section 4b);
+# The script applies that hash to /etc/shadow on every boot (see section 5b);
 # it never invents a password and never logs the hash.
+#
+# REMOVING the password is a full stop, in both directions. /etc/shadow lives in
+# the container's writable layer, so a password that was ever applied survives a
+# rebuild on its own: the generated sshd_config therefore states the real
+# password state (PasswordAuthentication/KbdInteractiveAuthentication yes only
+# when a hash was applied) AND the account's shadow hash field is replaced with
+# the never-matching marker `*` whenever no hash was applied (usermod -p '*',
+# NOT passwd -l - see below). A missing, empty, unreadable or unappliable hash
+# means password login is genuinely OFF for that boot - and keys keep working.
+# The log line reports exactly what was enforced.
+#
+# WHY NOT `passwd -l` (verified empirically on THIS image, not assumed):
+# passwd -l / usermod -L prefix the stored hash with `!`, which on this image
+# (OpenSSH 10.2p1, UsePAM no) ALSO blocks public-key authentication - the login
+# then fails with "Permission denied (publickey,password,keyboard-interactive)"
+# even for a valid authorized_keys entry. `usermod --expiredate 1` resets the
+# pubkey connection outright. Setting the hash FIELD to `*` disables password
+# auth while leaving the account fully valid for pubkey auth. So the lock is
+# `usermod -p '*'`, and it is undone simply by applying a real hash (chpasswd
+# overwrites the whole field).
+#
+# Watching sshd: the -e log lands on the persistent volume at
+# /config/.ssh-host/sshd.log (survives restarts), capped at
+# $SSHD_LOG_MAX_LINES lines, rewritten in place at every start. From the Docker
+# host: `tail -f <vol>/.ssh-host/sshd.log`; from inside the container:
+# `tail -f /config/.ssh-host/sshd.log`.
+#
+# Why the cap is an in-place trim and not svlogd/rotatelogs: CHECKED, and
+# neither ships in this image. `command -v svlogd rotatelogs logrotate
+# newsyslog busybox` finds none of them; the shipped `logger` (util-linux) only
+# forwards to the host's journal/syslog and cannot rotate or cap sshd's own
+# file descriptor, and installing a rotator at boot would add a package install
+# to every start. Residual risk, stated plainly: the cap is only rewritten once
+# per container start, so a burst of more than $SSHD_LOG_MAX_LINES lines
+# BETWEEN two starts still lands in the file until the next start - it is
+# trimmed again then, and `tail -n $SSHD_LOG_MAX_LINES <log>` shows the same
+# most-recent view at any time.
 #
 # Everything host-specific is derived at RUNTIME, not baked into the image: the
 # uid/gid of `abc` is mapped from the host's PUID/PGID (501/20 on the dev host,
@@ -147,26 +184,73 @@ chmod 700 /config/.ssh
 chmod 600 "$SSH_AUTH_KEYS"
 chown "$SSHD_USER:$SSHD_GROUP" /config/.ssh "$SSH_AUTH_KEYS"
 
-# --- 4. sshd_config written at boot ----------------------------------------
+# --- 4. Decide the password state ONCE, before writing sshd_config ----------
+# Single source of truth for this boot. A hash that is missing, empty,
+# whitespace-only or unreadable means password auth is OFF - and OFF must mean
+# OFF in the /etc/shadow sense too, because /etc/shadow persists across rebuilds
+# and a password applied on an earlier boot would otherwise keep working after
+# the hash was removed. The state is computed from the hash file itself, not
+# from whether a hash was applied before, so this boot's config always matches
+# this boot's account.
+SSHD_PWD_HASH=""
+SSHD_PASSWORD_AUTH=0
+if [ -f "$SSHD_PWD_HASH_FILE" ] && [ -r "$SSHD_PWD_HASH_FILE" ]; then
+    # tr strips stray whitespace/newline so a whitespace-only file counts as
+    # empty (chpasswd would get nothing to apply anyway).
+    SSHD_PWD_HASH="$(tr -d '[:space:]' < "$SSHD_PWD_HASH_FILE" 2>/dev/null || true)"
+    if [ -n "$SSHD_PWD_HASH" ]; then
+        SSHD_PASSWORD_AUTH=1
+    else
+        echo "[start-sshd] $SSHD_PWD_HASH_FILE exists but holds no hash (empty/whitespace); treating password auth as OFF." >&2
+    fi
+fi
+if [ "$SSHD_PASSWORD_AUTH" -eq 1 ]; then
+    # Secret material: 600, owned by the sshd user. Locked down in case it was
+    # ever written loose.
+    chmod 600 "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
+    chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
+fi
+
+# --- 5. sshd_config written at boot (from the state decided in 4) -----------
 # Written at boot, not baked in, because the runtime user's uid/gid are
 # host-mapped (so is the group name in AuthorizedKeysFile ownership checks).
+# It has to be written BEFORE the password is applied below (5b), because the
+# config's password lines are fixed once and sshd -t validates them here; 5b
+# then enforces the same state on /etc/shadow. The lines are the written record
+# of the state decided in 4: PasswordAuthentication/KbdInteractiveAuthentication
+# yes when a hash applies, and no/no/AuthenticationMethods publickey when it
+# does not. The config itself must prove the state - a log line alone proves
+# nothing, and sshd would honour a stale `yes`.
+if [ "$SSHD_PASSWORD_AUTH" -eq 1 ]; then
+    SSHD_PASSWORD_AUTH_LINE="PasswordAuthentication yes"
+    SSHD_KBD_INTERACTIVE_LINE="KbdInteractiveAuthentication yes"
+    SSHD_AUTH_METHODS_LINE="# no AuthenticationMethods line: publickey AND password are both accepted"
+else
+    SSHD_PASSWORD_AUTH_LINE="PasswordAuthentication no"
+    SSHD_KBD_INTERACTIVE_LINE="KbdInteractiveAuthentication no"
+    SSHD_AUTH_METHODS_LINE="AuthenticationMethods publickey"
+fi
 cat > "$SSHD_CONFIG" <<EOF
 # Written at boot by /custom-cont-init.d/start-sshd.sh - do not edit by hand,
 # it is regenerated on every container start.
 Port $SSHD_PORT
 AddressFamily any
 
-# Password + key. PasswordAuthentication yes so the abc password works; keep
-# PermitEmptyPasswords no and PermitRootLogin no so it is permissive, not
-# reckless. Omitting the AuthenticationMethods-publickey line means the
-# password path is not overridden by a key-only setting. PubkeyAuthentication yes means
-# existing keys keep working alongside passwords. UsePAM no (matches the live
-# container) so the shadow hash applied in 4b is consulted directly.
+# Password state for THIS boot was decided in section 4 of start-sshd.sh from
+# the hash file itself; these lines record it. PasswordAuthentication yes means
+# a hash applied in 5b; no + AuthenticationMethods publickey means none did.
+# Keep PermitEmptyPasswords no and PermitRootLogin no either way - permissive,
+# not reckless. PubkeyAuthentication yes is unconditional: existing keys keep
+# working with or without a password (disabling the password in 5b replaces the
+# shadow hash FIELD, it does not touch the account, so pubkey auth still works).
+# UsePAM no (matches the live container) so the shadow hash applied in 5b is
+# consulted directly.
 PermitRootLogin no
-PasswordAuthentication yes
+$SSHD_PASSWORD_AUTH_LINE
 PermitEmptyPasswords no
 PubkeyAuthentication yes
-KbdInteractiveAuthentication yes
+$SSHD_KBD_INTERACTIVE_LINE
+$SSHD_AUTH_METHODS_LINE
 UsePAM no
 AllowUsers $SSHD_USER
 AuthorizedKeysFile $SSH_AUTH_KEYS
@@ -202,37 +286,69 @@ if ! /usr/sbin/sshd -t -f "$SSHD_CONFIG"; then
     exit 1
 fi
 
-# --- 4b. Password (sha512 hash on the persistent volume) -------------------
-# Apply the abc password to /etc/shadow at every boot, read from the volume.
-# This is what makes the password survive a rebuild: the secret lives on /config,
-# not in the image. chpasswd -e takes an ENCRYPTED hash (not cleartext), so the
-# file never contains the actual password. Idempotent and safe to re-run. The
-# hash is never echoed to the log. If absent/empty we do NOT invent a password
-# and do NOT fail the boot - we log that `abc` is key-only until one is supplied.
-if [ -s "$SSHD_PWD_HASH_FILE" ]; then
-    # Lock it down in case it was ever written loose: secret material, 600 abc.
-    chmod 600 "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
-    chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_PWD_HASH_FILE" 2>/dev/null || true
-    # tr strips any stray whitespace/newline so chpasswd sees exactly the hash.
-    if printf '%s:%s\n' "$SSHD_USER" "$(tr -d '[:space:]' < "$SSHD_PWD_HASH_FILE")" | chpasswd -e; then
-        echo "[start-sshd] applied '$SSHD_USER' password hash from $SSHD_PWD_HASH_FILE to /etc/shadow."
+# --- 5b. Password (sha512 hash on the persistent volume) -------------------
+# Enforce the state decided in section 4: /etc/shadow must agree with the
+# sshd_config written above, in BOTH directions.
+#
+#   hash applied  -> PasswordAuthentication yes in the config, password set on
+#                    the account. This is what makes the password survive a
+#                    rebuild: the secret lives on /config, not in the image.
+#                    chpasswd -e takes an ENCRYPTED hash (not cleartext), so the
+#                    file never contains the actual password. Idempotent and
+#                    safe to re-run. The hash is never echoed to the log.
+#   no hash       -> PasswordAuthentication no in the config AND the shadow hash
+#                    field set to `*`, because /etc/shadow is part of the
+#                    container's writable layer and would otherwise keep
+#                    authenticating the password that was applied on some
+#                    earlier boot. The log line reports what was actually
+#                    enforced.
+#
+# Disabling the password is `usermod -p '*'`: the shadow hash FIELD becomes
+# the never-matching marker `*`, so no password can authenticate over ANY path,
+# while the account itself stays valid and public-key auth keeps working (both
+# verified on this image; `passwd -l`'s `!` prefix also blocks pubkey there and
+# would lock the operator out, so it is deliberately NOT used).
+if [ "$SSHD_PASSWORD_AUTH" -eq 1 ]; then
+    if printf '%s:%s\n' "$SSHD_USER" "$SSHD_PWD_HASH" | chpasswd -e; then
+        # chpasswd overwrites the whole hash field, so this also clears the `*`
+        # marker left by a boot where no hash was present: re-adding a password
+        # fully restores password login, so no marker can outlive its reason.
+        echo "[start-sshd] applied '$SSHD_USER' password hash from $SSHD_PWD_HASH_FILE to /etc/shadow; password authentication ENABLED."
     else
-        echo "[start-sshd] WARNING: failed to apply password hash from $SSHD_PWD_HASH_FILE; password login for '$SSHD_USER' may not work." >&2
+        # Never continue in a half-applied state: the config says `yes` while
+        # the account may hold a stale or unusable hash. Fail the boot loudly.
+        echo "[start-sshd] FATAL: chpasswd -e failed for '$SSHD_USER' from $SSHD_PWD_HASH_FILE; refusing to continue with a half-applied password state." >&2
+        exit 1
     fi
 else
-    echo "[start-sshd] note: password auth is enabled but no password hash is configured at $SSHD_PWD_HASH_FILE; '$SSHD_USER' is key-only until one is supplied (see script header)."
+    # No usable hash for this boot: make the shadow hash field `*` so a password
+    # applied on an earlier boot cannot authenticate through any path.
+    if usermod -p '*' "$SSHD_USER" >/dev/null 2>&1; then
+        echo "[start-sshd] no password hash at $SSHD_PWD_HASH_FILE; password authentication DISABLED for '$SSHD_USER' (PasswordAuthentication no, AuthenticationMethods publickey, shadow hash field set to '*' - public-key login unaffected)."
+    else
+        # Fall back to writing shadow directly: same effect, and /etc/shadow is a
+        # plain file this script already owns the semantics of.
+        if sed -i "s|^${SSHD_USER}:[^:]*:|${SSHD_USER}:*:|" /etc/shadow 2>/dev/null; then
+            echo "[start-sshd] no password hash at $SSHD_PWD_HASH_FILE; password authentication DISABLED for '$SSHD_USER' (shadow hash field set to '*' via direct shadow edit)."
+        else
+            echo "[start-sshd] FATAL: could not disable password auth for '$SSHD_USER' (no hash at $SSHD_PWD_HASH_FILE); a previously applied password may still be live in /etc/shadow." >&2
+            exit 1
+        fi
+    fi
 fi
 
-# --- 5. Start sshd detached (nohup) ----------------------------------------
+# --- 6. Start sshd detached (nohup) ----------------------------------------
 # Bounded logging: the -e log below appends to a file on the persistent
-# volume, which would grow without limit across restarts. At startup, keep
-# only the last $SSHD_LOG_MAX_LINES lines, rewritten in place - sshd's
-# O_APPEND descriptor keeps writing to the same path.
-if [ -f "$SSHD_LOG" ] && [ "$(wc -l < "$SSHD_LOG" 2>/dev/null || echo 0)" -gt "$SSHD_LOG_MAX_LINES" ]; then
+# volume, which would grow without limit across restarts. Keep only the last
+# $SSHD_LOG_MAX_LINES lines, rewritten in place, UNCONDITIONALLY (not only when
+# the file already exceeds the cap) - sshd's O_APPEND descriptor keeps writing
+# to the same path. Why a trim and not svlogd/rotatelogs, plus the residual
+# risk: see the header note under 'Watching sshd'.
+if [ -f "$SSHD_LOG" ]; then
     tail -n "$SSHD_LOG_MAX_LINES" "$SSHD_LOG" > "${SSHD_LOG}.keep" 2>/dev/null
     cat "${SSHD_LOG}.keep" > "$SSHD_LOG"
     rm -f "${SSHD_LOG}.keep"
-    echo "[start-sshd] rotated sshd log down to its last $SSHD_LOG_MAX_LINES lines."
+    echo "[start-sshd] trimmed sshd log to its last $SSHD_LOG_MAX_LINES lines."
 fi
 
 # Idempotent: skip startup ONLY when the master daemon is alive AND actually
@@ -261,7 +377,7 @@ else
     echo "[start-sshd] sshd launched (pid $!); logging to $SSHD_LOG."
 fi
 
-# --- 6. Confirm it is actually listening -----------------------------------
+# --- 7. Confirm it is actually listening -----------------------------------
 SSHD_UP=0
 for ATTEMPT in $(seq 1 15); do
     if ss -ltn 2>/dev/null | grep -q ":${SSHD_PORT} " \
@@ -286,4 +402,8 @@ fi
 # - the master check above relaunches it even with session children still open.
 touch "$SSHD_MARKER"
 chown "$SSHD_USER:$SSHD_GROUP" "$SSHD_MARKER" 2>/dev/null || true
-echo "[start-sshd] done. user '$SSHD_USER', key + password auth; keys at $SSH_AUTH_KEYS, password hash at $SSHD_PWD_HASH_FILE."
+if [ "$SSHD_PASSWORD_AUTH" -eq 1 ]; then
+    echo "[start-sshd] done. user '$SSHD_USER', key + password auth; keys at $SSH_AUTH_KEYS, password hash at $SSHD_PWD_HASH_FILE."
+else
+    echo "[start-sshd] done. user '$SSHD_USER', key-only auth (password authentication disabled for this boot); keys at $SSH_AUTH_KEYS, password hash at $SSHD_PWD_HASH_FILE."
+fi
