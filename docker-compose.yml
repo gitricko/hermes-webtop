@@ -41,8 +41,9 @@ services:
       # Code-server specific ports (adjust as needed)
       - 8888:8888
       # SSH into the container (reachable over tailnet/LAN). The container's own
-      # port is 22; this just exposes it on the Docker host. Key auth only - see
-      # docker/start-sshd.sh.
+      # port is 22; this just exposes it on the Docker host. Public-key auth by
+      # default; a password hash on the volume adds password auth - see
+      # docker/start-sshd.sh and the README's SSH section.
       - 2222:22
     # Recommended to prevent modern web browsers from crashing
     shm_size: "1gb" 

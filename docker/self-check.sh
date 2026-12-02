@@ -10,6 +10,8 @@
 #
 # Behavioural env vars (thresholds only):
 #   HERMES_WEBTOP_SKIP_CHECKS     — comma-separated check names to skip
+#     (`services` also skips the SSH auth-state invariant, see the Services
+#     section: the invariant is enforced there, next to the :22 probe).
 #   HERMES_WEBTOP_DISK_WARN_PCT   — disk % threshold for warning (default: 85)
 #   HERMES_WEBTOP_CRITICAL_SERVICES — space-separated ports whose failure →
 #     exit 2 (default: 3000 8888 7352 20128 22 — includes sshd on :22).
@@ -21,6 +23,11 @@
 #   0  — all checks passed (or only warnings)
 #   1  — one or more warnings (disk, cron, etc.)
 #   2  — one or more critical failures (service down, config broken)
+#
+# SSH is covered by two complementary checks: the :22 port probe in Services
+# (is sshd listening?) and the auth-state invariant in the same section (is
+# what it enforces still the password state start-sshd.sh intended?). The
+# invariant is a regression guard, documented in place where it is enforced.
 
 set -euo pipefail
 
@@ -216,6 +223,142 @@ if ! should_skip "services"; then
   else
     echo ""
     _fail "Services Ports" "failed to respond within ${PORT_POLL_TIMEOUT}s"
+  fi
+
+  # ── SSH auth-state invariant (regression guard) ──────────────────────────
+  # start-sshd.sh derives ONE password state from the hash file and makes the
+  # two artifacts sshd actually consults agree with it. Both artifacts stay
+  # silent in every other probe in this file - the port still answers "SSH-"
+  # and the service still comes up - so a regression in either would otherwise
+  # reach production unnoticed:
+  #
+  #   * an AuthenticationMethods line back in the PASSWORD config. sshd reads
+  #     a comma list as SEQUENTIAL, i.e. "publickey AND password": BOTH
+  #     factors would become required and a key-less device could no longer
+  #     log in with the password alone. That is the incident this guards
+  #     against, which is why the password state ships with NO
+  #     AuthenticationMethods line at all - either factor alone suffices.
+  #   * /etc/shadow disagreeing with the hash file. /etc/shadow is
+  #     writable-layer state, so a password applied on an earlier boot
+  #     survives an image flash; a hash removal must therefore force the
+  #     field to `*`. Nothing compared the two, which is the exact gap that
+  #     let the mangled-hash incident through.
+  #
+  # Derived from the same sources start-sshd.sh uses: the hash file on the
+  # persistent volume, the config sshd reads at startup, the shadow record it
+  # reads at auth time. root-only paths are read through `sudo -n` (the user
+  # self-check runs as, `abc`, is in the `sudo` group on this image); when
+  # neither works the check degrades to a WARNING, never to a silent pass.
+  SSHD_AUTH_CFG="/etc/ssh/sshd_config"
+  SSHD_AUTH_HASH_FILE="/config/.ssh-host/abc.passwd"
+
+  _ssh_auth_rootcat() {   # cat a root-only file, escalating only when needed
+    local f="$1"
+    if [ -r "$f" ]; then cat "$f" 2>/dev/null; return 0; fi
+    command -v sudo >/dev/null 2>&1 || return 1
+    sudo -n cat "$f" 2>/dev/null
+  }
+
+  if [ -f "$SSHD_AUTH_CFG" ]; then
+    # Read the two root-owned/root-only sources and record HOW each read went.
+    # `|| VAR=$?` (not bare `|| true`) so a failed escalation read is
+    # distinguishable from a successful read of an EMPTY file - the two must not
+    # be conflated, and the script runs under `set -euo pipefail`, where a bare
+    # `VAR=$(cmd)` returning non-zero would abort the whole report.
+    AUTH_CFG_RC=0
+    AUTH_CFG_TEXT="$(_ssh_auth_rootcat "$SSHD_AUTH_CFG")" || AUTH_CFG_RC=$?
+
+    # Hash-file state, using the SAME emptiness semantics start-sshd.sh applies:
+    # a missing OR whitespace-only file means "no password" (key-only), and both
+    # are legitimately different from "present but unreadable".
+    AUTH_HASH=""
+    AUTH_HASHFILE_STATE="absent"
+    if [ -f "$SSHD_AUTH_HASH_FILE" ]; then
+      AUTH_HASHFILE_RC=0
+      AUTH_HASHFILE_RAW="$(_ssh_auth_rootcat "$SSHD_AUTH_HASH_FILE")" || AUTH_HASHFILE_RC=$?
+      if [ "$AUTH_HASHFILE_RC" -ne 0 ]; then
+        AUTH_HASHFILE_STATE="unreadable"
+      else
+        AUTH_HASH="$(printf '%s' "$AUTH_HASHFILE_RAW" | tr -d '[:space:]')"
+        if [ -n "$AUTH_HASH" ]; then
+          AUTH_HASHFILE_STATE="hash"
+        else
+          AUTH_HASHFILE_STATE="empty"
+        fi
+      fi
+    fi
+
+    # AuthenticationMethods lines that are NOT comments: a leading '#' makes it
+    # a comment, and the password state's "# no AuthenticationMethods line: ..."
+    # marker must not count as the directive itself.
+    AUTH_CFG_METHODS="$(printf '%s\n' "$AUTH_CFG_TEXT" | grep -cE '^[[:space:]]*AuthenticationMethods' || true)"
+    [ -n "$AUTH_CFG_METHODS" ] || AUTH_CFG_METHODS=0
+    AUTH_SHADOW_FIELD=""
+    if command -v sudo >/dev/null 2>&1; then
+      AUTH_SHADOW_FIELD="$(sudo -n sh -c 'getent shadow abc' 2>/dev/null | tail -1 | cut -d: -f2)"
+    fi
+
+    if [ "$AUTH_CFG_RC" -ne 0 ] || [ -z "$AUTH_CFG_TEXT" ]; then
+      _warn "Auth State" "cannot read ${SSHD_AUTH_CFG} as $(id -un); SSH auth invariant NOT verified"
+      json_add "ssh-auth" "warn" "sshd_config unreadable; auth invariant not verified" "{}"
+    elif [ "$AUTH_HASHFILE_STATE" = "unreadable" ]; then
+      _warn "Auth State" "${SSHD_AUTH_HASH_FILE} exists but is not readable as $(id -un); SSH auth invariant NOT verified"
+      json_add "ssh-auth" "warn" "password hash file unreadable; auth invariant not verified" "{}"
+    elif [ "$AUTH_HASHFILE_STATE" = "hash" ]; then
+      # PASSWORD enforced for this boot. AuthenticationMethods must be ABSENT:
+      # with it, a comma list would turn key+password into key AND password.
+      if [ "$AUTH_CFG_METHODS" -eq 0 ] \
+         && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes'; then
+        _ok "Auth State" "password enforced: PasswordAuthentication yes, NO AuthenticationMethods line"
+        json_add "ssh-auth" "ok" "password state: PasswordAuthentication yes and no AuthenticationMethods line" "{\"state\":\"password\"}"
+      else
+        _fail "Auth State" "password state (hash file present) but sshd_config is not key-agnostic: ${AUTH_CFG_METHODS} AuthenticationMethods line(s)/PasswordAuthentication != yes — a sequential 'publickey,password' list demands BOTH factors"
+        json_add "ssh-auth" "fail" "sshd_config contradicts the password state" "{\"state\":\"password\",\"auth_methods_lines\":${AUTH_CFG_METHODS}}"
+      fi
+      # Hash-file vs shadow consistency: the hash that actually authenticates
+      # must be the one persisted on the volume, not a stale or mangled one.
+      if [ -z "$AUTH_SHADOW_FIELD" ]; then
+        _warn "Auth Shadow" "cannot read /etc/shadow for abc; hash-file/shadow consistency NOT verified"
+        json_add "ssh-auth-shadow" "warn" "shadow unreadable; consistency not verified" "{\"state\":\"password\"}"
+      elif [ "$AUTH_SHADOW_FIELD" = "$AUTH_HASH" ]; then
+        _ok "Auth Shadow" "shadow hash matches ${SSHD_AUTH_HASH_FILE}"
+        json_add "ssh-auth-shadow" "ok" "shadow hash matches the hash file" "{\"state\":\"password\"}"
+      else
+        _fail "Auth Shadow" "shadow hash differs from ${SSHD_AUTH_HASH_FILE} (stale, mangled or empty) — the authenticating hash is not the one on the volume"
+        json_add "ssh-auth-shadow" "fail" "shadow hash diverges from the hash file" "{\"state\":\"password\"}"
+      fi
+    else
+      # KEY-ONLY enforced: no hash (absent or empty), so publickey is the only
+      # method the config may permit.
+      if [ "$AUTH_HASHFILE_STATE" = "empty" ]; then
+        echo "   (note: ${SSHD_AUTH_HASH_FILE} is present but empty — treated as key-only, as start-sshd.sh does)"
+      fi
+      if [ "$AUTH_CFG_METHODS" -eq 1 ] \
+         && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qE '^[[:space:]]*AuthenticationMethods[[:space:]]+publickey([[:space:]]|$)' \
+         && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no'; then
+        _ok "Auth State" "key-only enforced: AuthenticationMethods publickey + PasswordAuthentication no"
+        json_add "ssh-auth" "ok" "key-only state: AuthenticationMethods publickey and PasswordAuthentication no" "{\"state\":\"keyonly\"}"
+      else
+        _fail "Auth State" "key-only state (no hash file) but sshd_config is inconsistent: expected AuthenticationMethods publickey + PasswordAuthentication no, found ${AUTH_CFG_METHODS} AuthenticationMethods line(s)"
+        json_add "ssh-auth" "fail" "sshd_config contradicts the key-only state" "{\"state\":\"keyonly\",\"auth_methods_lines\":${AUTH_CFG_METHODS}}"
+      fi
+      # The shadow field must be the never-matching marker, so a password
+      # applied on an earlier boot cannot authenticate over any path.
+      if [ -z "$AUTH_SHADOW_FIELD" ]; then
+        _warn "Auth Shadow" "cannot read /etc/shadow for abc; key-only lock NOT verified"
+        json_add "ssh-auth-shadow" "warn" "shadow unreadable; key-only lock not verified" "{\"state\":\"keyonly\"}"
+      elif [ "$AUTH_SHADOW_FIELD" = "*" ]; then
+        _ok "Auth Shadow" "shadow hash field is '*' (no password can authenticate)"
+        json_add "ssh-auth-shadow" "ok" "shadow hash field is '*'" "{\"state\":\"keyonly\"}"
+      else
+        _fail "Auth Shadow" "key-only state but the shadow hash field is not '*' — a password from an earlier boot may still authenticate"
+        json_add "ssh-auth-shadow" "fail" "shadow hash field is not '*' in key-only state" "{\"state\":\"keyonly\"}"
+      fi
+    fi
+  else
+    # openssh-server never provisioned here (start-sshd.sh not run): nothing to
+    # assert, exactly as the :22 probe above is opt-out for such environments.
+    echo "   (sshd not provisioned — ${SSHD_AUTH_CFG} absent, auth invariant not enforced)"
   fi
 
 else
