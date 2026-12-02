@@ -132,6 +132,7 @@ Perfect for:
 - **Auto-start OmniRoute** — You need some configuration before it work but it is flexible and powerful
 - **Pi coding agent** — pre-installed CLI; default model set to `omniroute` (`auto-fastest`). Launch it from the **Pi Agent** desktop icon or run `pi` / `pi -p "prompt"` in a terminal. Config lives in `~/.pi/agent/` (seeded once, then user-editable).
 - **Auto-start Ollama** — custom init script on WebTop boot
+- **SSH in on port 2222** — public-key login by default; add a volume-persisted password hash for password-only login ([setup](#🔑-ssh-access-key-and-password))
 - **Colima / local Docker support** ready
 - **Built-in code-server IDE** — browser-based VS Code on port `8888`
 - **Multiple AI VSCode Extension preinstall/config with _9Router_** - Cline, Hermes and ClaudeCode
@@ -179,6 +180,78 @@ GitHub Codespaces forwards ports **privately by default** (this is the setting t
 **Bottom line**: This is actually **more secure** for experimentation than running Docker locally on your personal machine (no accidental exposure, no firewall holes, no persistent processes on your hardware).
 
 **For production use** we still recommend moving the same Docker image to your own VPS or server with additional hardening (firewall, HTTPS reverse proxy, strong secrets, etc.). This Codespace version is perfect for safe testing and development.
+
+## 🔑 SSH access: key and password
+
+The container runs an SSH server on its own port `22`, published on the Docker host as **port `2222`** — reachable over your tailnet or LAN. Two independent ways in:
+
+```bash
+ssh -p 2222 abc@<host>            # password alone
+ssh -p 2222 -i <your key> abc@<host>   # public key alone
+```
+
+**Either one alone is sufficient** — key *and* password are separate authentication methods, not two factors of the same one. You do not need a key to use the password, and you do not need the password to use a key.
+
+- **Public key** — paste it into `/config/.ssh/authorized_keys` (inside the container; on the host at `<vol>/.ssh/authorized_keys`).
+- **Password** — one-time setup below. It lives only on the persistent volume, never in the image.
+
+The design tradeoff, stated plainly: a password on a port that is reachable beyond your tailnet is brute-forceable. The operator chose password auth, so it is delivered cleanly rather than half-enabled; Tailscale and the physical host are the security layers that make this acceptable.
+
+### One-time password setup (on the Docker host)
+
+`Makefile`/`docker-compose` deploy a volume named `hermes-webtop-config` mounted at `/config`. The password hash lives in a subdirectory of that volume, `.ssh-host/`:
+
+```bash
+openssl passwd -6 \
+  | sudo tee /var/lib/docker/volumes/hermes-webtop-config/_data/.ssh-host/abc.passwd
+    # prompts for the new password; writes the sha512-crypt hash, never the cleartext
+sudo chmod 600 /var/lib/docker/volumes/hermes-webtop-config/_data/.ssh-host/abc.passwd
+docker restart hermes-webtop
+```
+
+From then on:
+
+```bash
+ssh -p 2222 abc@<host>     # type the password. No key involved.
+```
+
+Inside the container the same file is `/config/.ssh-host/abc.passwd` — a single hash line. `openssl passwd -6` prints a sha512-crypt hash; storing it means neither the image nor your shell history ever holds the cleartext password.
+
+> On a remote Codespaces-style host you may not have shell access to the host filesystem, so write the same bytes through a one-off container instead — the path is the volume, not the host: `docker run --rm -i -v hermes-webtop-config:/volume alpine sh -c 'mkdir -p /volume/.ssh-host; cat > /volume/.ssh-host/abc.passwd' < hash.txt` (then restart the container).
+
+### Rotating the password
+
+Repeat the same three steps with the new password. `chpasswd -e` replaces the shadow field wholesale, so the old hash cannot survive.
+
+### Removing the password entirely
+
+Delete the hash file from the volume and restart the container:
+
+```bash
+sudo rm /var/lib/docker/volumes/hermes-webtop-config/_data/.ssh-host/abc.passwd
+docker restart hermes-webtop
+```
+
+That returns the container to **key-only**: the boot script then writes `PasswordAuthentication no` + `AuthenticationMethods publickey` and forces the account's password field to the never-matching marker `*`, so the previously working password is **provably dead** — it is not merely "still accepted if nobody restarted". Public-key login is unaffected.
+
+### Why the hash file exists (and why not just `passwd`)
+
+A password set the ordinary way — `docker exec -it hermes-webtop passwd abc` — is written to `/etc/shadow`, which lives in the **container's writable layer**. It therefore silently dies with every image flash, and it cannot be version-controlled, backed up, or handed to a colleague. The `abc.passwd` hash file is on the **persistent volume**, so it survives image rebuilds and container recreation. That is the whole point of keeping it: the boot script re-reads it on every start and re-applies it, so the password state you configured is the state you get.
+
+The boot script is also what keeps the two states from drifting apart. It computes exactly one answer per boot — "a hash is present" or "no hash" — and makes **both** of sshd's inputs agree with it:
+
+| state | `sshd_config` | `/etc/shadow` field |
+|---|---|---|
+| `abc.passwd` present, non-empty | `PasswordAuthentication yes`, **no** `AuthenticationMethods` line | the hash from the file |
+| absent / empty / whitespace | `PasswordAuthentication no`, `AuthenticationMethods publickey` | `*` (matches nothing) |
+
+So removing the file cannot leave a live password behind, and adding one cannot leave `PasswordAuthentication no` behind.
+
+### ⚠️ Do not add an `AuthenticationMethods` line
+
+`AuthenticationMethods` takes a **comma-separated list that means SEQUENTIAL** — every listed method must succeed, in order. So `AuthenticationMethods publickey,password` would require *both* a key and a password, and a key-less device could no longer log in with the password alone. The password state therefore ships with **no `AuthenticationMethods` line at all**: with no line, sshd accepts any single one of the enabled methods.
+
+The generated config is rewritten on every container start from the hash file, so a hand-edit does not survive a restart — but if you hand-edit it anyway, add nothing. The boot-time self-check (`self-check`) now asserts this invariant and fails the health report if the config and the account ever disagree, including an injected `publickey,password` line.
 
 ## 🆙 Upgrade to new version
 If the repo is updated and you want to update your image to the latest version. You can use 
