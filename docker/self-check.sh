@@ -69,18 +69,31 @@ _fail() { local label="$1" msg="$2"; printf "  ${RED}❌${NC} %-18s %s\n" "$labe
 
 json_add() {
   # json_add <name> <status: ok|warn|fail> <message> [detail_json]
+  #
+  # name/status/message are passed as argv, NOT interpolated into the Python
+  # source. The previous "$(echo "$m" | sed ...)" escaping emitted a literal
+  # backslash-quote into the program text, which is invalid inside a
+  # single-quoted Python literal: the first message containing an apostrophe
+  # (e.g. "shadow hash field is '*'") raised SyntaxError and killed the whole
+  # report under `set -e`. argv cannot be mis-parsed by any quoting, so any
+  # message is safe now.
   local name="$1" status="$2" message="$3" detail="${4:-null}"
   JSON_RESULTS=$(echo "$JSON_RESULTS" | python3 -c "
 import json,sys
 results = json.loads(sys.stdin.read())
+try:
+    detail = json.loads(sys.argv[4])
+except Exception:
+    detail = None
 results.append({
-  'name': '$name',
-  'status': '$status',
-  'message': '$(echo "$message" | sed "s/'/\\\\\\\\'/g")',
-  'detail': $detail
+  'name': sys.argv[1],
+  'status': sys.argv[2],
+  'message': sys.argv[3],
+  'detail': detail
 })
 print(json.dumps(results))
-")
+" "$name" "$status" "$message" "$detail") \
+    || return 0   # a malformed detail must not abort the report
 }
 
 should_skip() {
@@ -290,12 +303,19 @@ if ! should_skip "services"; then
 
     # AuthenticationMethods lines that are NOT comments: a leading '#' makes it
     # a comment, and the password state's "# no AuthenticationMethods line: ..."
-    # marker must not count as the directive itself.
-    AUTH_CFG_METHODS="$(printf '%s\n' "$AUTH_CFG_TEXT" | grep -cE '^[[:space:]]*AuthenticationMethods' || true)"
+    # marker must not count as the directive itself. -i because sshd accepts
+    # keyword names without regard to case, so a lower-cased directive must
+    # still be counted.
+    AUTH_CFG_METHODS="$(printf '%s\n' "$AUTH_CFG_TEXT" | grep -ciE '^[[:space:]]*AuthenticationMethods' || true)"
     [ -n "$AUTH_CFG_METHODS" ] || AUTH_CFG_METHODS=0
+    # `|| AUTH_SHADOW_FIELD=""` (not a bare assignment): `sudo -n` exits non-zero
+    # when the caller may not escalate without a password, which under
+    # `set -euo pipefail` would abort the entire report before either warning
+    # branch. A failed read must degrade to "unverified", never kill the report.
     AUTH_SHADOW_FIELD=""
     if command -v sudo >/dev/null 2>&1; then
-      AUTH_SHADOW_FIELD="$(sudo -n sh -c 'getent shadow abc' 2>/dev/null | tail -1 | cut -d: -f2)"
+      AUTH_SHADOW_FIELD="$(sudo -n sh -c 'getent shadow abc' 2>/dev/null | tail -1 | cut -d: -f2)" \
+        || AUTH_SHADOW_FIELD=""
     fi
 
     if [ "$AUTH_CFG_RC" -ne 0 ] || [ -z "$AUTH_CFG_TEXT" ]; then
@@ -334,7 +354,7 @@ if ! should_skip "services"; then
         echo "   (note: ${SSHD_AUTH_HASH_FILE} is present but empty — treated as key-only, as start-sshd.sh does)"
       fi
       if [ "$AUTH_CFG_METHODS" -eq 1 ] \
-         && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qE '^[[:space:]]*AuthenticationMethods[[:space:]]+publickey([[:space:]]|$)' \
+         && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qiE '^[[:space:]]*AuthenticationMethods[[:space:]]+publickey([[:space:]]|$)' \
          && printf '%s\n' "$AUTH_CFG_TEXT" | grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no'; then
         _ok "Auth State" "key-only enforced: AuthenticationMethods publickey + PasswordAuthentication no"
         json_add "ssh-auth" "ok" "key-only state: AuthenticationMethods publickey and PasswordAuthentication no" "{\"state\":\"keyonly\"}"
