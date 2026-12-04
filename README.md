@@ -15,10 +15,10 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
 <p align="center">
 <!-- versions-begin: managed by scripts/sync-badges.sh — do not edit between markers -->
   <a href="https://github.com/NousResearch/hermes-agent">
-    <img src="https://img.shields.io/badge/Hermes%20Agent-0.23.5-purple?logo=github" alt="Hermes Agent version">
+    <img src="https://img.shields.io/badge/Hermes%20Agent-0.23.6-purple?logo=github" alt="Hermes Agent version">
   </a>
   <a href="https://pi.dev">
-    <img src="https://img.shields.io/badge/PI%20Agent-1.7.0-brown?logo=github" alt="PI Agent version">
+    <img src="https://img.shields.io/badge/PI%20Agent-1.8.0-brown?logo=github" alt="PI Agent version">
   </a>
   <a href="https://www.npmjs.com/package/omniroute">
     <img src="https://img.shields.io/badge/OmniRoute-3.8.54-orange?logo=npm" alt="OmniRoute version">
@@ -27,7 +27,7 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/9Router-0.5.123-green?logo=npm" alt="9Router version">
   </a>
   <a href="https://github.com/ollama/ollama">
-    <img src="https://img.shields.io/badge/Ollama-0.40.19-yellow?logo=ollama" alt="Ollama version">
+    <img src="https://img.shields.io/badge/Ollama-0.40.21-yellow?logo=ollama" alt="Ollama version">
   </a>
   <a href="https://github.com/mnemon-dev/mnemon">
     <img src="https://img.shields.io/badge/Mnemon-0.2.15-pink?logo=github" alt="Mnemon version">
