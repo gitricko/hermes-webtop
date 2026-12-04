@@ -33,7 +33,7 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/Mnemon-0.2.15-pink?logo=github" alt="Mnemon version">
   </a>
   <a href="https://nodejs.org">
-    <img src="https://img.shields.io/badge/Node.js-26.13.1-brightgreen?logo=node.js" alt="Node.js version">
+    <img src="https://img.shields.io/badge/Node.js-26.14.0-brightgreen?logo=node.js" alt="Node.js version">
   </a>
   <a href="https://github.com/coder/code-server">
     <img src="https://img.shields.io/badge/Code%20Server-4.146.0-blue?logo=code" alt="Code Server version">
