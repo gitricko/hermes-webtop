@@ -51,9 +51,15 @@ OMNIROUTE_RESTART_DELAY="${OMNIROUTE_RESTART_DELAY:-3}"
     # Single-instance guard: exit quietly if another loop already owns the lock.
     flock -n 9 || exit 0
 
+    # Supervisor's own pid. `$$` reports the parent shell -- this block runs under
+    # `runuser -l abc` (zsh), where $BASHPID is unset and $$ is still the parent,
+    # and that parent exits once init finishes. `sh -c 'echo $PPID'` reports this
+    # subshell, whose pid stays valid for the loop's whole lifetime.
+    OMNIROUTE_SUPERVISOR_PID="$(sh -c 'echo $PPID')"
+
     # Hold the lock for the whole lifetime of the loop (fd 9 is closed on exit).
     while true; do
-        echo "[start-omniroute] $(date '+%Y-%m-%dT%H:%M:%S') omniroute serve starting (pid $$)" >> "$OMNIROUTE_LOG"
+        echo "[start-omniroute] $(date '+%Y-%m-%dT%H:%M:%S') omniroute serve starting (supervisor pid $OMNIROUTE_SUPERVISOR_PID)" >> "$OMNIROUTE_LOG"
         # Runs in the loop's foreground (no inner nohup/background) so its exit is observed directly.
         omniroute serve --no-open --log >> "$OMNIROUTE_LOG" 2>&1
         rc=$?
