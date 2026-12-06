@@ -27,7 +27,41 @@ ensure_ownership "/usr/local/lib/node_modules/omniroute" &
 echo "[start-omniroute] Starting OmniRoute..."
 export REDIS_URL=""
 export OMNIROUTE_FETCH_START_TIMEOUT_CAP_MS=300000
-nohup omniroute serve --no-open --log > /tmp/omniroute.log 2>&1 &
+
+# Keep-alive supervisor for OmniRoute (replaces the fire-and-forget nohup serve).
+# The loop runs in the background so the fresh-init block below (healthz wait,
+# requireLogin flip, combo create) keeps executing while it holds the port.
+# A bare `nohup omniroute serve &` never restarted a dead serve process, leaving
+# the webtop routerless until the container was rebuilt.
+#
+# flock on a dedicated lockfile makes this loop start exactly once per container:
+# a re-run of this init script (or a second boot) is a no-op while the loop is
+# alive, so two loops never fight for port 20128.
+# /tmp is world-writable, so the lock and log are writable by the abc user that
+# this whole block runs under.
+export OMNIROUTE_LOG="/tmp/omniroute.log"
+export OMNIROUTE_LOCK="/tmp/omniroute.lock"
+export OMNIROUTE_SUPERVISOR_LOG="/tmp/omniroute-supervisor.log"
+OMNIROUTE_RESTART_DELAY="${OMNIROUTE_RESTART_DELAY:-3}"
+
+(
+    # Survive a terminal/session hangup, as the previous nohup did for the serve process.
+    trap '' HUP
+
+    # Single-instance guard: exit quietly if another loop already owns the lock.
+    flock -n 9 || exit 0
+
+    # Hold the lock for the whole lifetime of the loop (fd 9 is closed on exit).
+    while true; do
+        echo "[start-omniroute] $(date '+%Y-%m-%dT%H:%M:%S') omniroute serve starting (pid $$)" >> "$OMNIROUTE_LOG"
+        # Runs in the loop's foreground (no inner nohup/background) so its exit is observed directly.
+        omniroute serve --no-open --log >> "$OMNIROUTE_LOG" 2>&1
+        rc=$?
+        echo "[start-omniroute] $(date '+%Y-%m-%dT%H:%M:%S') omniroute serve exited (rc=$rc), restarting in ${OMNIROUTE_RESTART_DELAY}s" >> "$OMNIROUTE_LOG"
+        # Bounded backoff so a crash-looping binary cannot spin hot.
+        sleep "$OMNIROUTE_RESTART_DELAY"
+    done
+) 9> "$OMNIROUTE_LOCK" >> "$OMNIROUTE_SUPERVISOR_LOG" 2>&1 &
 
 if [ "$INIT_OMNIROUTE" -eq "1" ]; then
     echo "[start-omniroute] OmniRoute is fresh. Creating auto-fastest combo..."
