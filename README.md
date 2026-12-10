@@ -18,13 +18,13 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/Hermes%20Agent-0.23.6-purple?logo=github" alt="Hermes Agent version">
   </a>
   <a href="https://pi.dev">
-    <img src="https://img.shields.io/badge/PI%20Agent-1.8.0-brown?logo=github" alt="PI Agent version">
+    <img src="https://img.shields.io/badge/PI%20Agent-1.9.1-brown?logo=github" alt="PI Agent version">
   </a>
   <a href="https://www.npmjs.com/package/omniroute">
     <img src="https://img.shields.io/badge/OmniRoute-3.8.55-orange?logo=npm" alt="OmniRoute version">
   </a>
   <a href="https://www.npmjs.com/package/9router">
-    <img src="https://img.shields.io/badge/9Router-0.5.128-green?logo=npm" alt="9Router version">
+    <img src="https://img.shields.io/badge/9Router-0.5.131-green?logo=npm" alt="9Router version">
   </a>
   <a href="https://github.com/ollama/ollama">
     <img src="https://img.shields.io/badge/Ollama-0.40.21-yellow?logo=ollama" alt="Ollama version">
@@ -33,10 +33,10 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/Mnemon-0.2.15-pink?logo=github" alt="Mnemon version">
   </a>
   <a href="https://nodejs.org">
-    <img src="https://img.shields.io/badge/Node.js-26.14.0-brightgreen?logo=node.js" alt="Node.js version">
+    <img src="https://img.shields.io/badge/Node.js-26.15.0-brightgreen?logo=node.js" alt="Node.js version">
   </a>
   <a href="https://github.com/coder/code-server">
-    <img src="https://img.shields.io/badge/Code%20Server-4.149.0-blue?logo=code" alt="Code Server version">
+    <img src="https://img.shields.io/badge/Code%20Server-4.150.0-blue?logo=code" alt="Code Server version">
   </a>
   <a href="https://github.com/herdrdev/herdr">
     <img src="https://img.shields.io/badge/herdr-0.9.5-red?logo=terminal" alt="herdr version">
