@@ -24,10 +24,10 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/OmniRoute-3.8.55-orange?logo=npm" alt="OmniRoute version">
   </a>
   <a href="https://www.npmjs.com/package/9router">
-    <img src="https://img.shields.io/badge/9Router-0.5.131-green?logo=npm" alt="9Router version">
+    <img src="https://img.shields.io/badge/9Router-0.6.1-green?logo=npm" alt="9Router version">
   </a>
   <a href="https://github.com/ollama/ollama">
-    <img src="https://img.shields.io/badge/Ollama-0.40.21-yellow?logo=ollama" alt="Ollama version">
+    <img src="https://img.shields.io/badge/Ollama-0.40.22-yellow?logo=ollama" alt="Ollama version">
   </a>
   <a href="https://github.com/mnemon-dev/mnemon">
     <img src="https://img.shields.io/badge/Mnemon-0.2.15-pink?logo=github" alt="Mnemon version">
@@ -40,6 +40,9 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
   </a>
   <a href="https://github.com/herdrdev/herdr">
     <img src="https://img.shields.io/badge/herdr-0.9.5-red?logo=terminal" alt="herdr version">
+  </a>
+  <a href="https://github.com/herdrdev/herdr-core">
+    <img src="https://img.shields.io/badge/hc-0.1.23-red?logo=terminal" alt="hc version">
   </a>
 <!-- versions-end -->
 </p>

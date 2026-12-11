@@ -633,6 +633,35 @@ else
   echo "   (skipped)"
 fi
 
+# ── 9. Herdr ─────────────────────────────────────────────────────────────────
+section "Herdr"
+
+if ! should_skip "herdr"; then
+  # 1. herdr binary
+  if command -v herdr >/dev/null 2>&1; then
+    herdr_ver=$(herdr --version 2>/dev/null | head -1 || true)
+    [ -n "$herdr_ver" ] || herdr_ver="installed"
+    _ok "herdr" "$herdr_ver"
+    json_add "herdr:binary" "ok" "$herdr_ver" "{}"
+  else
+    _fail "herdr" "herdr not in PATH"
+    json_add "herdr:binary" "fail" "herdr not in PATH" "{}"
+  fi
+
+  # 2. hc binary (herdr-core with an hc symlink)
+  if command -v hc >/dev/null 2>&1; then
+    hc_ver=$(hc --version 2>/dev/null | head -1 || true)
+    [ -n "$hc_ver" ] || hc_ver="installed"
+    _ok "hc" "$hc_ver"
+    json_add "hc:binary" "ok" "$hc_ver" "{}"
+  else
+    _fail "hc" "hc not in PATH"
+    json_add "hc:binary" "fail" "hc not in PATH" "{}"
+  fi
+else
+  echo "   (skipped)"
+fi
+
 # ── Summary ──────────────────────────────────────────────────────────────────
 section "Summary"
 echo ""

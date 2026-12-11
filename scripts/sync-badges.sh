@@ -46,6 +46,7 @@ BADGES=(
     "NODE_VERSION|https://nodejs.org|brightgreen|node.js"
     "CODE_SERVER_VERSION|https://github.com/coder/code-server|blue|code"
     "HERDR_VERSION|https://github.com/herdrdev/herdr|red|terminal"
+    "HC_VERSION|https://github.com/herdrdev/herdr-core|red|terminal"
 )
 
 # Display label per ARG (falls back to a humanized ARG name).
@@ -62,6 +63,7 @@ label() {
         NODE_VERSION)        echo "Node.js" ;;
         CODE_SERVER_VERSION) echo "Code Server" ;;
         HERDR_VERSION)       echo "herdr" ;;
+        HC_VERSION)          echo "hc" ;;
         *) echo "${1%_VERSION}" ;;
     esac
 }
