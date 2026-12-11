@@ -1,12 +1,13 @@
 ARG HERMES_VERSION=0.23.6
 ARG OMNIROUTE_VERSION=3.8.55
-ARG NINEROUTER_VERSION=0.5.131
-ARG OLLAMA_VERSION=0.40.21
+ARG NINEROUTER_VERSION=0.6.1
+ARG OLLAMA_VERSION=0.40.22
 ARG NODE_VERSION=26.15.0
 ARG CODE_SERVER_VERSION=4.150.0
 ARG PI_VERSION=1.9.1
 ARG MNEMON_VERSION=0.2.15
 ARG HERDR_VERSION=0.9.5
+ARG HC_VERSION=0.1.23
 ARG TARGETARCH
 
 # Use the official Ollama image to get the binary
@@ -153,5 +154,16 @@ RUN set -eux; \
     /tmp/fm-install-herdr.sh /usr/local/bin; \
     test "$(/usr/local/bin/herdr --version | awk '{print $2; exit}')" = "${HERDR_VERSION}"; \
     rm -f /tmp/fm-install-herdr.sh
+
+# Install the pinned hc CLI (herdr-core) beside herdr; installed binary only, no boot service.
+# HC_VERSION is a bump guard: it must match the pin inside scripts/fm-install-hc.sh
+# (build context is ./docker, so the COPY source is relative to that directory).
+ARG HC_VERSION
+COPY scripts/fm-install-hc.sh /tmp/fm-install-hc.sh
+RUN set -eux; \
+    chmod +x /tmp/fm-install-hc.sh; \
+    /tmp/fm-install-hc.sh /usr/local/bin; \
+    test "$(/usr/local/bin/herdr-core --version | awk '{print $2; exit}')" = "${HC_VERSION}"; \
+    rm -f /tmp/fm-install-hc.sh
 
 EXPOSE 8888 3000
