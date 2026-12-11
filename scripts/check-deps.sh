@@ -38,6 +38,7 @@ OLLAMA_VERSION="$(arg OLLAMA_VERSION)"
 CODE_SERVER_VERSION="$(arg CODE_SERVER_VERSION)"
 MNEMON_VERSION="$(arg MNEMON_VERSION)"
 HERDR_VERSION="$(arg HERDR_VERSION)"
+HC_VERSION="$(arg HC_VERSION)"
 
 # --- latest-version sources ---
 npm_latest() {  # $1 = npm package name
@@ -102,6 +103,12 @@ print(max(vs, key=lambda v: [int(p) for p in v.split('.')]) if vs else '?')" "$1
         || echo "?"
 }
 
+hc_latest() {  # herdr-core release manifest: flat JSON, top-level 'version'
+    curl -s "https://releases.herdr.dev/core/latest.json" \
+        | python3 -c "import json,sys; print(json.load(sys.stdin).get('version','?'))" 2>/dev/null \
+        || echo "?"
+}
+
 check() {  # $1 = display name, $2 = ARG name, $3 = current, $4 = latest
     if [ "$4" = "?" ] || [ -z "$3" ]; then
         printf '  %-18s current=%s | latest=UNAVAILABLE\n' "$1" "$3"
@@ -130,6 +137,7 @@ check "ollama"          "OLLAMA_VERSION"       "${OLLAMA_VERSION}"       "$(gh_l
 check "code-server"     "CODE_SERVER_VERSION"  "${CODE_SERVER_VERSION}"  "$(gh_latest coder/code-server)"
 check "mnemon"          "MNEMON_VERSION"       "${MNEMON_VERSION}"       "$(gh_latest mnemon-dev/mnemon)"
 check "herdr"           "HERDR_VERSION"        "${HERDR_VERSION}"        "$(gh_latest herdrdev/herdr)"
+check "hc"              "HC_VERSION"           "${HC_VERSION}"           "$(hc_latest)"
 
 # --- --fix: rewrite versioned ARG lines in place ---
 if [ "$FIX" -ne 1 ]; then
