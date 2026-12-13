@@ -1,0 +1,46 @@
+{
+  "combo": "auto-fastest",
+  "strategy": "auto",
+  "source": "https://opencode.ai/zen/v1/models",
+  "filter": [
+    "*-free",
+    "*-contributor-free"
+  ],
+  "excluded": [
+    {
+      "id": "oc/ll-alpha-free",
+      "reason": "Model is unavailable upstream (2026-10)"
+    },
+    {
+      "id": "oc/jev-1.13-free",
+      "reason": "ModelProtocolUnsupported over chat completions"
+    },
+    {
+      "id": "oc/union-alpha",
+      "reason": "Upstream 400 Model is unavailable (2026-10)"
+    },
+    {
+      "id": "oc/minimax-m3.1-flash-free",
+      "reason": "Upstream 410 ModelDeprecated - use deepseek-v4.1-flash-free (already in models)"
+    },
+    {
+      "id": "oc/flint-40b-free",
+      "reason": "No longer valid upstream (2026-12)"
+    },
+    {
+      "id": "oc/tinsel-alpha-free",
+      "reason": "No longer valid upstream (2026-12)"
+    }
+  ],
+  "models": [
+    "oc/mimo-v2.6-flash-free",
+    "oc/deepseek-v4.1-flash-free",
+    "oc/iceman-free",
+    "oc/nemotron-3.5-super-vl-free",
+    "oc/nemotron-3.5-lightning-free",
+    "oc/hy4-flash-free",
+    "oc/subq-savant-1.4-free",
+    "oc/muse-ember-1.1-free",
+    "oc/flint-v1.1-free"
+  ]
+}

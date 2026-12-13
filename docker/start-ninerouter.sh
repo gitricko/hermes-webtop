@@ -76,10 +76,18 @@ else
   echo "[start-ninerouter] No existing auto-fastest combo found"
 fi
 
-# 4) create new auto-fastest combo with free oc/ models (matches https://github.com/gitricko/.minions/blob/main/etc/9router-models.json)
+# 4) create new auto-fastest combo with free oc/ models (source: docker/9router-models.json, synced by scripts/sync-9router-models.sh)
 echo "[start-ninerouter] Creating new auto-fastest combo with free oc/ models..."
 
-MODELS='["oc/mimo-v2.6-flash-free","oc/deepseek-v4.1-flash-free","oc/iceman-free","oc/beam-free","oc/flint-40b-free","oc/nemotron-3.5-super-vl-free","oc/nemotron-3.5-lightning-free","oc/hy4-flash-free","oc/seaglass-alpha-free"]'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODELS_JSON="${MODELS_JSON:-${SCRIPT_DIR}/9router-models.json}"
+if [[ -f "$MODELS_JSON" ]]; then
+  MODELS="$(jq -c '.models' "$MODELS_JSON")"
+  echo "[start-ninerouter] Loaded $(echo "$MODELS" | jq 'length') models from $MODELS_JSON"
+else
+  echo "[start-ninerouter] WARN: $MODELS_JSON not found, using built-in fallback"
+  MODELS='["oc/mimo-v2.6-flash-free","oc/deepseek-v4.1-flash-free","oc/iceman-free","oc/nemotron-3.5-super-vl-free","oc/nemotron-3.5-lightning-free","oc/hy4-flash-free","oc/subq-savant-1.4-free","oc/muse-ember-1.1-free","oc/flint-v1.1-free"]'
+fi
 
 CREATE_RESPONSE=$(curl -s -X POST "$BASE_URL/api/combos" -H "Content-Type: application/json" "${AUTH_ARGS[@]}" -d "{\"name\":\"auto-fastest\",\"models\":$MODELS}")
 

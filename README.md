@@ -18,13 +18,13 @@ _Run Hermes-Agent inside a browser-based VSCode + Linux desktop with free LLM su
     <img src="https://img.shields.io/badge/Hermes%20Agent-0.23.6-purple?logo=github" alt="Hermes Agent version">
   </a>
   <a href="https://pi.dev">
-    <img src="https://img.shields.io/badge/PI%20Agent-1.9.1-brown?logo=github" alt="PI Agent version">
+    <img src="https://img.shields.io/badge/PI%20Agent-1.10.0-brown?logo=github" alt="PI Agent version">
   </a>
   <a href="https://www.npmjs.com/package/omniroute">
     <img src="https://img.shields.io/badge/OmniRoute-3.8.55-orange?logo=npm" alt="OmniRoute version">
   </a>
   <a href="https://www.npmjs.com/package/9router">
-    <img src="https://img.shields.io/badge/9Router-0.6.1-green?logo=npm" alt="9Router version">
+    <img src="https://img.shields.io/badge/9Router-0.6.2-green?logo=npm" alt="9Router version">
   </a>
   <a href="https://github.com/ollama/ollama">
     <img src="https://img.shields.io/badge/Ollama-0.40.22-yellow?logo=ollama" alt="Ollama version">
