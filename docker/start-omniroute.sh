@@ -27,6 +27,8 @@ ensure_ownership "/usr/local/lib/node_modules/omniroute" &
 echo "[start-omniroute] Starting OmniRoute..."
 export REDIS_URL=""
 export OMNIROUTE_FETCH_START_TIMEOUT_CAP_MS=300000
+export STREAM_READINESS_TIMEOUT_MS=300000
+export STREAM_READINESS_MAX_TIMEOUT_MS=600000
 
 # Keep-alive supervisor for OmniRoute (replaces the fire-and-forget nohup serve).
 # The loop runs in the background so the fresh-init block below (healthz wait,
