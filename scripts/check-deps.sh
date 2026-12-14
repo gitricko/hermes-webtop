@@ -129,9 +129,9 @@ check "omniroute"       "OMNIROUTE_VERSION"    "${OMNIROUTE_VERSION}"    "$(npm_
 check "pi-coding-agent" "PI_VERSION"           "${PI_VERSION}"           "$(npm_latest @earendil-works/pi-coding-agent)"
 echo ""
 echo "GitHub-release binaries:"
-# hermes-agent switched from date tags (v20*) to semver tags (v0*); pin the
-# selector to the current scheme so a date tag never compares as "newer"
-check "hermes-agent"    "HERMES_VERSION"       "${HERMES_VERSION}"       "$(gh_latest NousResearch/hermes-agent v0*)"
+# hermes-agent renumbered from the v0 line to v1.0.x; pin the selector to the
+# current line so a date tag (v20*) never compares as "newer"
+check "hermes-agent"    "HERMES_VERSION"       "${HERMES_VERSION}"       "$(gh_latest NousResearch/hermes-agent v1*)"
 check "node"            "NODE_VERSION"         "${NODE_VERSION}"         "$(node_latest "${NODE_VERSION}")"
 check "ollama"          "OLLAMA_VERSION"       "${OLLAMA_VERSION}"       "$(gh_latest ollama/ollama)"
 check "code-server"     "CODE_SERVER_VERSION"  "${CODE_SERVER_VERSION}"  "$(gh_latest coder/code-server)"
